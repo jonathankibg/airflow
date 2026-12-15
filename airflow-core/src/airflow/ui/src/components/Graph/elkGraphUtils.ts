@@ -21,6 +21,7 @@ import type { ElkNode, ElkExtendedEdge, ElkShape } from "elkjs";
 import type { EdgeResponse, NodeResponse } from "openapi/requests/types.gen";
 
 import type { Direction } from "./DirectionDropdown";
+import { MAPPED_NODE_MIN_WIDTH_PX, getMappedNodeHeight } from "./mappedNodeLayout";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -45,10 +46,16 @@ export type FormattedNode = {
   childCount?: number;
   edges?: Array<FormattedEdge>;
   isGroup: boolean;
+  isLoop?: boolean;
   isMapped?: boolean;
   isOpen?: boolean;
+  loopMaxIterations?: number;
   setupTeardownType?: NodeResponse["setup_teardown_type"];
   team?: string | null;
+  triggerId?: number | null;
+  triggerStatus?: NodeResponse["trigger_status"];
+  uiColor?: string | null;
+  uiFgcolor?: string | null;
 } & ElkShape &
   NodeResponse;
 
@@ -56,6 +63,8 @@ export type GenerateElkProps = {
   direction: Direction;
   edges: Array<EdgeResponse>;
   font: string;
+  /** Map indexes listed in each expanded mapped task's node, which grows to hold them. */
+  mappedRowCounts?: Record<string, number>;
   nodes: Array<NodeResponse>;
   openGroupIds?: Array<string>;
 };
@@ -100,6 +109,19 @@ const formatElkEdge = (edge: EdgeResponse, font: string, node?: NodeResponse): F
   sources: [edge.source_id],
   targets: [edge.target_id],
 });
+
+const areSetsEqual = (left: Set<string>, right: Set<string>) => {
+  if (left.size !== right.size) {
+    return false;
+  }
+  for (const value of left) {
+    if (!right.has(value)) {
+      return false;
+    }
+  }
+
+  return true;
+};
 
 /**
  * Returns true when every child task with at least one external connection
@@ -179,22 +201,9 @@ export const hasUniformExternalConnectivity = (
     return false;
   }
 
-  const setsEqual = (left: Set<string>, right: Set<string>) => {
-    if (left.size !== right.size) {
-      return false;
-    }
-    for (const value of left) {
-      if (!right.has(value)) {
-        return false;
-      }
-    }
-
-    return true;
-  };
-
   return rest.every(
     (profile) =>
-      setsEqual(profile.sources, reference.sources) && setsEqual(profile.targets, reference.targets),
+      areSetsEqual(profile.sources, reference.sources) && areSetsEqual(profile.targets, reference.targets),
   );
 };
 
@@ -288,6 +297,7 @@ export const generateElkGraph = ({
   direction,
   edges: unformattedEdges,
   font,
+  mappedRowCounts,
   nodes,
   openGroupIds,
 }: GenerateElkProps): ElkNode => {
@@ -346,12 +356,16 @@ export const generateElkGraph = ({
         edges: internalEdges,
         id: node.id,
         isGroup: true,
+        isLoop: node.is_loop === null ? undefined : node.is_loop,
         isOpen,
         label: node.label,
         layoutOptions: {
           "elk.padding": "[top=80,left=15,bottom=15,right=15]",
           ...(direction === "RIGHT" ? { "elk.portConstraints": "FIXED_SIDE" } : {}),
         },
+        loopMaxIterations: node.loop_max_iterations ?? undefined,
+        uiColor: node.ui_color,
+        uiFgcolor: node.ui_fgcolor,
       };
     }
 
@@ -365,10 +379,24 @@ export const generateElkGraph = ({
       });
     }
 
-    const label = `${node.label}${node.is_mapped ? "[1000]" : ""}${node.children ? ` + ${node.children.length} tasks` : ""}`;
-    let width = getTextWidth(label, font);
+    // A mapped task carries a group-style "+ 1000 Mapped" toggle in its header, so budget for it.
+    const label = `${node.label}${node.is_mapped ? "[1000]" : ""}${node.children ? ` + ${node.children.length} tasks` : ""}${
+      node.is_mapped && !node.children ? " + 1000 Mapped" : ""
+    }`;
+    let width = getTextWidth(label, font) + 16; // 16 for icons
+
+    // Budget the inline loop-iteration badge's width too, else it overlaps the "+ N tasks" button.
+    if (node.is_loop) {
+      width += getTextWidth(` ${node.loop_max_iterations ?? ""}`, font) + 20; // 20 for the loop icon
+    }
     const hasStateBar = Boolean(node.is_mapped) || Boolean(node.children);
     let height = hasStateBar ? 90 : 80;
+    const mappedRowCount = mappedRowCounts?.[node.id];
+
+    if (mappedRowCount !== undefined) {
+      height = getMappedNodeHeight(mappedRowCount);
+      width = Math.max(width, MAPPED_NODE_MIN_WIDTH_PX);
+    }
 
     if (node.type === "join") {
       width = 10;
@@ -384,14 +412,20 @@ export const generateElkGraph = ({
       height,
       id: node.id,
       isGroup: Boolean(node.children),
+      isLoop: node.is_loop === null ? undefined : node.is_loop,
       isMapped: node.is_mapped === null ? undefined : node.is_mapped,
       label: node.label,
       layoutOptions: direction === "RIGHT" ? { "elk.portConstraints": "FIXED_SIDE" } : undefined,
+      loopMaxIterations: node.loop_max_iterations ?? undefined,
       operator: node.operator,
       setupTeardownType: node.setup_teardown_type,
       team: node.team,
       tooltip: node.tooltip,
+      triggerId: node.trigger_id,
+      triggerStatus: node.trigger_status,
       type: node.type,
+      uiColor: node.ui_color,
+      uiFgcolor: node.ui_fgcolor,
       width,
     };
   };
@@ -406,9 +440,6 @@ export const generateElkGraph = ({
     layoutOptions: {
       "elk.core.options.EdgeLabelPlacement": "CENTER",
       "elk.direction": direction,
-      // SIMPLE placement is a single-pass algorithm — much faster than the
-      // default BRANDES_KOEPF four-pass approach with acceptable quality for DAGs.
-      "elk.layered.nodePlacement.strategy": "SIMPLE",
       // Crossing minimisation thoroughness (default 7) controls how many random
       // sweeps are attempted. Drop to 3 for large graphs where the extra passes
       // rarely pay off and add noticeable layout latency.
